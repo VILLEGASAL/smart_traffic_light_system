@@ -1,29 +1,35 @@
 import cv2
-import time
 import numpy as np
 from ultralytics import YOLO
-from PyQt6.QtCore import QThread, pyqtSignal, Qt
-from PyQt6.QtGui import QImage
+from PySide6.QtCore import QThread, Signal
+from PySide6.QtGui import QImage
 
 # ================= CONFIGURATION =================
-MODEL_NAME = 'best.pt'      
-CONFIDENCE = 0.5            
-ZONE_SIZE = 500             
-ALERT_FLASH_SPEED = 0.5    
+MODEL_NAME = 'best_ncnn_model'  # Folder containing model.ncnn.bin
+CONFIDENCE = 0.45            
 
-# Colors (BGR Format)
+# COCO Class IDs: 2=Car, 3=Motorcycle, 5=Bus, 7=Truck
+VEHICLE_CLASSES = [2, 3, 5, 7] 
+
+# ⚠️ EMERGENCY SETTINGS
+# Set this to your custom trained ID. 
+# For testing with standard YOLO, we use 7 (Truck) to simulate an ambulance.
+EMERGENCY_CLASS_ID = 7  
+
+# Colors (BGR)
 COLOR_NEON_GREEN = (57, 255, 20)
 COLOR_RED = (0, 0, 255)
-COLOR_WHITE = (255, 255, 255)
 COLOR_BLACK_TRANSPARENT = (0, 0, 0)
+BBOX_COLORS = [
+    (164,120,87), (68,148,228), (93,97,209), (178,182,133), (88,159,106)
+]
 # =================================================
 
 def draw_transparent_rect(img, x, y, w, h, color, alpha=0.5):
+    """Helper: Draws semi-transparent rectangle on frame"""
     img_h, img_w, _ = img.shape
-    x = max(0, x)
-    y = max(0, y)
-    w = min(w, img_w - x)
-    h = min(h, img_h - y)
+    x, y = max(0, x), max(0, y)
+    w, h = min(w, img_w - x), min(h, img_h - y)
     if w <= 0 or h <= 0: return
 
     sub_img = img[y:y+h, x:x+w]
@@ -33,101 +39,110 @@ def draw_transparent_rect(img, x, y, w, h, color, alpha=0.5):
     img[y:y+h, x:x+w] = res
 
 class DetectionThread(QThread):
-    change_pixmap_signal = pyqtSignal(QImage)
+    # Signals to send data back to the GUI
+    change_pixmap_signal = Signal(QImage)
+    count_signal = Signal(int)
+    emergency_signal = Signal(bool)
+
+    def __init__(self):
+        super().__init__()
+        self._run_flag = True
 
     def run(self):
-        print(f"[INFO] Loading {MODEL_NAME}...")
+        print(f"[INFO] Loading NCNN Model: {MODEL_NAME}...")
         try:
-            model = YOLO(MODEL_NAME)
-        except:
-            print(f"[ERROR] Could not find '{MODEL_NAME}'.")
+            # Load NCNN model
+            model = YOLO(MODEL_NAME, task='detect') 
+            print(f"[SUCCESS] Loaded {MODEL_NAME}")
+        except Exception as e:
+            print(f"[ERROR] Could not load '{MODEL_NAME}'. Error: {e}")
             return
 
+        # Open Standard Webcam (Index 0)
         cap = cv2.VideoCapture(0)
-        # Set to HD resolution
-        cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1280) 
-        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
+        cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
+        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
 
         if not cap.isOpened():
-            print("[ERROR] Camera not found.")
+            print("[ERROR] Could not open Webcam.")
             return
 
         font = cv2.FONT_HERSHEY_SIMPLEX
 
-        while True:
+        while self._run_flag:
             ret, frame = cap.read()
-            if not ret: break
+            if not ret:
+                break
 
-            height, width, _ = frame.shape
+            HEIGHT, WIDTH, _ = frame.shape
+
+            # Define Detection Zone (Center)
+            zone_size = 400 
+            x1_zone = (WIDTH // 2) - (zone_size // 2)
+            y1_zone = (HEIGHT // 2) - (zone_size // 2)
+            x2_zone = (WIDTH // 2) + (zone_size // 2)
+            y2_zone = (HEIGHT // 2) + (zone_size // 2)
+
+            # --- INFERENCE ---
+            # Filter classes to speed up NCNN
+            search_classes = VEHICLE_CLASSES + [EMERGENCY_CLASS_ID]
+            results = model(frame, verbose=False, conf=CONFIDENCE, classes=search_classes)[0]
             
-            x1_zone = (width // 2) - (ZONE_SIZE // 2)
-            y1_zone = (height // 2) - (ZONE_SIZE // 2)
-            x2_zone = (width // 2) + (ZONE_SIZE // 2)
-            y2_zone = (height // 2) + (ZONE_SIZE // 2)
-
-            results = model(frame, verbose=False)[0]
-
             current_count = 0
             emergency_detected = False
 
             for box in results.boxes:
                 x1, y1, x2, y2 = map(int, box.xyxy[0])
-                conf = float(box.conf[0])
                 cls = int(box.cls[0])
-                label = model.names[cls].upper()
+                
+                # Check Center Point
+                cx, cy = (x1 + x2) // 2, (y1 + y2) // 2
+                in_zone = (x1_zone < cx < x2_zone) and (y1_zone < cy < y2_zone)
 
-                obj_center_x = (x1 + x2) // 2
-                obj_center_y = (y1 + y2) // 2
-                in_zone = (x1_zone < obj_center_x < x2_zone) and (y1_zone < obj_center_y < y2_zone)
-
-                if in_zone and conf > CONFIDENCE:
+                if in_zone:
                     current_count += 1
-                    if "EMEGENCY" in label or "EMERGENCY" in label:
+                    
+                    if cls == EMERGENCY_CLASS_ID:
                         emergency_detected = True
-                        box_color = COLOR_RED
+                        label = "EMERGENCY"
+                        color = COLOR_RED
+                        thick = 4
                     else:
-                        box_color = COLOR_NEON_GREEN
+                        label = model.names[cls] if model.names else str(cls)
+                        color = BBOX_COLORS[cls % len(BBOX_COLORS)]
+                        thick = 2
 
-                    cv2.rectangle(frame, (x1, y1), (x2, y2), box_color, 2)
-                    (w, h), _ = cv2.getTextSize(label, font, 0.6, 1)
-                    cv2.rectangle(frame, (x1, y1 - 20), (x1 + w, y1), box_color, -1)
-                    cv2.putText(frame, label, (x1, y1 - 5), font, 0.6, (0,0,0), 1, cv2.LINE_AA)
+                    # Draw Box & Label
+                    cv2.rectangle(frame, (x1, y1), (x2, y2), color, thick)
+                    (w_t, h_t), _ = cv2.getTextSize(label, font, 0.5, 1)
+                    cv2.rectangle(frame, (x1, y1 - 20), (x1 + w_t, y1), color, -1)
+                    cv2.putText(frame, label, (x1, y1 - 5), font, 0.5, (255,255,255), 1, cv2.LINE_AA)
 
-            draw_transparent_rect(frame, 20, 20, 260, 90, COLOR_BLACK_TRANSPARENT, alpha=0.6)
-            cv2.putText(frame, "VEHICLES IN ZONE", (35, 50), font, 0.6, (200, 200, 200), 1, cv2.LINE_AA)
-            cv2.putText(frame, f"{current_count:02d}", (35, 95), font, 1.5, COLOR_NEON_GREEN, 2, cv2.LINE_AA)
-
-            zone_color = COLOR_NEON_GREEN if current_count > 0 else (100, 100, 100)
-            zone_thickness = 4 if current_count > 0 else 2
+            # --- OVERLAYS ---
+            # Zone Box
+            zone_col = COLOR_RED if emergency_detected else (COLOR_NEON_GREEN if current_count > 0 else (100,100,100))
+            cv2.rectangle(frame, (x1_zone, y1_zone), (x2_zone, y2_zone), zone_col, 2)
             
-            if current_count > 0:
-                draw_transparent_rect(frame, x1_zone, y1_zone, ZONE_SIZE, ZONE_SIZE, COLOR_NEON_GREEN, alpha=0.1)
+            # Info Box
+            draw_transparent_rect(frame, 10, 10, 160, 60, COLOR_BLACK_TRANSPARENT, alpha=0.6)
+            cv2.putText(frame, f"VEHICLES: {current_count}", (20, 50), font, 0.7, COLOR_NEON_GREEN, 2)
 
-            cv2.rectangle(frame, (x1_zone, y1_zone), (x2_zone, y2_zone), zone_color, zone_thickness)
-            cv2.putText(frame, " SCANNING ZONE ", (x1_zone + 10, y1_zone - 10), font, 0.6, zone_color, 1, cv2.LINE_AA)
-
+            # Visual Alert on Video
             if emergency_detected:
-                if int(time.time() / ALERT_FLASH_SPEED) % 2 == 0:
-                    alert_color = COLOR_RED
-                    text_color = COLOR_WHITE
-                else:
-                    alert_color = COLOR_WHITE
-                    text_color = COLOR_RED
+                cv2.putText(frame, "!!! EMERGENCY !!!", (WIDTH//2 - 120, 50), font, 1.0, COLOR_RED, 3)
 
-                text = "!!! EMERGENCY VEHICLE DETECTED !!!"
-                (text_w, text_h), _ = cv2.getTextSize(text, font, 1.0, 2)
-                text_x = (width // 2) - (text_w // 2)
-                text_y = y2_zone + 60
-                draw_transparent_rect(frame, text_x - 20, text_y - text_h - 20, text_w + 40, text_h + 40, alert_color, alpha=0.8)
-                cv2.putText(frame, text, (text_x, text_y), font, 1.0, text_color, 2, cv2.LINE_AA)
+            # --- EMIT SIGNALS ---
+            self.count_signal.emit(current_count)
+            self.emergency_signal.emit(emergency_detected)
 
-            # --- PREPARE FOR PYQT ---
+            # Convert to Qt Image
             rgb_image = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
             h, w, ch = rgb_image.shape
-            bytes_per_line = ch * w
-            
-            # Send raw HD image (Do NOT scale here, we scale in GUI for full screen)
-            qt_image = QImage(rgb_image.data, w, h, bytes_per_line, QImage.Format.Format_RGB888)
+            qt_image = QImage(rgb_image.data, w, h, ch * w, QImage.Format.Format_RGB888)
             self.change_pixmap_signal.emit(qt_image)
 
         cap.release()
+
+    def stop(self):
+        self._run_flag = False
+        self.wait()
